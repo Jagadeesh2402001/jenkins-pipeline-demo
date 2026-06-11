@@ -1,29 +1,299 @@
 pipeline {
     agent any
+    tools {
+        maven 'Maven 3'
+    }
+    options {
+        disableConcurrentBuilds()
+    }
+    environment {
+        TOKEN_ID        = credentials('dev-git-token')
+        USER_ID         = 'Jagadeesh2402001'
+        TRIGGER_VERSION = "${env.GIT_TAG_NAME ?: ''}"
+        REPO_URL        = "https://github.com/Jagadeesh2402001/jenkins-pipeline-demo"
+        BRANCH_NAME     = "main"
+        REPO_NAME       = "jenkins-pipeline-demo"
+        ORG_NAME        = "Jagadeesh2402001"
+        NOTIFY_EMAIL    = "jagadeeshvenkatesh01@gmail.com"
+    }
 
     stages {
-        stage('Clone Repo') {
+
+        stage('SCM Checkout') {
             steps {
-                git branch: 'main', url: 'https://github.com/Jagadeesh2402001/jenkins-pipeline-demo.git'
+                script {
+                    dir('jenkins-pipeline-demo') {
+                        checkoutRepo("https://github.com/Jagadeesh2402001/jenkins-pipeline-demo.git", "main", true)
+                    }
+                }
             }
         }
 
-        stage('Build') {
+        stage('Extract Version & Validate Commit') {
             steps {
-                echo "Building..."
+                script {
+                    dir('jenkins-pipeline-demo') {
+                        def commitMessage    = sh(script: "git log -1 --pretty=%B", returnStdout: true).trim()
+                        def commitTimestamp  = sh(script: "git log -1 --format=%ct", returnStdout: true).trim().toInteger()
+                        def currentTimestamp = System.currentTimeMillis() / 1000 as int
+                        def timeDiff         = currentTimestamp - commitTimestamp
+
+                        echo "Commit Message: ${commitMessage}"
+                        echo "Time since commit: ${timeDiff} seconds"
+
+                        // Abort if commit is older than 12 hours
+                        if (timeDiff > 43200) {
+                            echo "Commit is too old (${timeDiff} seconds). Skipping."
+                            currentBuild.result = 'ABORTED'
+                            error("Stopping pipeline: commit too old.")
+                        }
+
+                        // Abort if keyword not found
+                        if (!(commitMessage =~ /(?i)Ready to build/)) {
+                            echo "Keyword 'Ready to build' not found. Skipping."
+                            currentBuild.result = 'ABORTED'
+                            error("Stopping pipeline: no trigger keyword.")
+                        }
+
+                        // Abort if developer didn't mention a version
+                        def versionMatch = (commitMessage =~ /(v\d+\.\d+\.\d+)/)
+                        if (versionMatch) {
+                            TRIGGER_VERSION = versionMatch[0][0]
+                            echo "Version found in commit message: ${TRIGGER_VERSION}"
+                        } else {
+                            echo "No version tag found. Developer must include version like v1.2.3"
+                            currentBuild.result = 'ABORTED'
+                            error("Stopping pipeline: no version tag in commit message.")
+                        }
+                    }
+                }
             }
         }
 
-        stage('Test') {
+        stage('Check Duplicate Tag') {
             steps {
-                echo "Testing..."
+                script {
+                    dir('jenkins-pipeline-demo') {
+                        withCredentials([string(credentialsId: 'dev-git-token', variable: 'GIT_TOKEN')]) {
+
+                            def tagExists = sh(
+                                script: "git ls-remote --tags origin refs/tags/${TRIGGER_VERSION}",
+                                returnStdout: true
+                            ).trim()
+
+                            if (tagExists) {
+                                currentBuild.result = 'FAILURE'
+                                error("""
+                                    ============================================
+                                    DUPLICATE TAG DETECTED: ${TRIGGER_VERSION}
+                                    ============================================
+                                    Tag '${TRIGGER_VERSION}' already exists from a previous build.
+                                    This tag cannot be reused.
+
+                                    Please update your commit message with a new version.
+                                    Example: 'Ready to build v1.0.1 - your description'
+                                    ============================================
+                                """)
+                            } else {
+                                echo "Tag '${TRIGGER_VERSION}' is new. Safe to proceed."
+                            }
+                        }
+                    }
+                }
             }
         }
 
-        stage('Deploy') {
+        stage('Apply Git Tag') {
             steps {
-                echo "Deploying..."
+                script {
+                    dir('jenkins-pipeline-demo') {
+                        tagRepo("${TRIGGER_VERSION}", "${REPO_NAME}")
+                    }
+                }
             }
         }
+    }
+
+    post {
+        success {
+            echo "Pipeline completed. Tag ${TRIGGER_VERSION} applied successfully."
+            emailext(
+                to: "${NOTIFY_EMAIL}",
+                subject: "Jenkins Build SUCCESS - ${REPO_NAME} - Tag ${TRIGGER_VERSION}",
+                body: """
+                    <html>
+                    <body style="font-family: Arial, sans-serif; padding: 20px;">
+
+                        <h2 style="color: #28a745;">Build Successful!</h2>
+
+                        <table border="1" cellpadding="8" cellspacing="0" style="border-collapse: collapse; width: 100%;">
+                            <tr style="background-color: #f2f2f2;">
+                                <td><b>Project</b></td>
+                                <td>${REPO_NAME}</td>
+                            </tr>
+                            <tr>
+                                <td><b>Branch</b></td>
+                                <td>${BRANCH_NAME}</td>
+                            </tr>
+                            <tr style="background-color: #f2f2f2;">
+                                <td><b>Tag Applied</b></td>
+                                <td>${TRIGGER_VERSION}</td>
+                            </tr>
+                            <tr>
+                                <td><b>Build Number</b></td>
+                                <td>#${BUILD_NUMBER}</td>
+                            </tr>
+                            <tr style="background-color: #f2f2f2;">
+                                <td><b>Build URL</b></td>
+                                <td><a href="${BUILD_URL}">${BUILD_URL}</a></td>
+                            </tr>
+                            <tr>
+                                <td><b>Triggered By</b></td>
+                                <td>${USER_ID}</td>
+                            </tr>
+                        </table>
+
+                        <br/>
+                        <p style="color: #28a745;"><b>Tag ${TRIGGER_VERSION} has been successfully applied to GitHub.</b></p>
+                        <p>Jenkins Automation</p>
+
+                    </body>
+                    </html>
+                """,
+                mimeType: 'text/html'
+            )
+        }
+
+        failure {
+            echo "Pipeline failed. Check logs above."
+            emailext(
+                to: "${NOTIFY_EMAIL}",
+                subject: "Jenkins Build FAILED - ${REPO_NAME} - Tag ${TRIGGER_VERSION}",
+                body: """
+                    <html>
+                    <body style="font-family: Arial, sans-serif; padding: 20px;">
+
+                        <h2 style="color: #dc3545;">Build Failed!</h2>
+
+                        <table border="1" cellpadding="8" cellspacing="0" style="border-collapse: collapse; width: 100%;">
+                            <tr style="background-color: #f2f2f2;">
+                                <td><b>Project</b></td>
+                                <td>${REPO_NAME}</td>
+                            </tr>
+                            <tr>
+                                <td><b>Branch</b></td>
+                                <td>${BRANCH_NAME}</td>
+                            </tr>
+                            <tr style="background-color: #f2f2f2;">
+                                <td><b>Tag Attempted</b></td>
+                                <td>${TRIGGER_VERSION}</td>
+                            </tr>
+                            <tr>
+                                <td><b>Build Number</b></td>
+                                <td>#${BUILD_NUMBER}</td>
+                            </tr>
+                            <tr style="background-color: #f2f2f2;">
+                                <td><b>Build URL</b></td>
+                                <td><a href="${BUILD_URL}">${BUILD_URL}</a></td>
+                            </tr>
+                            <tr>
+                                <td><b>Triggered By</b></td>
+                                <td>${USER_ID}</td>
+                            </tr>
+                        </table>
+
+                        <br/>
+                        <p style="color: #dc3545;"><b>Possible Reasons:</b></p>
+                        <ul>
+                            <li>Duplicate tag detected (${TRIGGER_VERSION} already exists)</li>
+                            <li>Git tagging or push error</li>
+                            <li>Checkout failed</li>
+                        </ul>
+                        <p>Please check the <a href="${BUILD_URL}console">build console logs</a> for more details.</p>
+                        <p>Jenkins Automation</p>
+
+                    </body>
+                    </html>
+                """,
+                mimeType: 'text/html'
+            )
+        }
+
+        aborted {
+            echo "Pipeline was aborted. No tag applied."
+            emailext(
+                to: "${NOTIFY_EMAIL}",
+                subject: "Jenkins Build ABORTED - ${REPO_NAME}",
+                body: """
+                    <html>
+                    <body style="font-family: Arial, sans-serif; padding: 20px;">
+
+                        <h2 style="color: #ffc107;">Build Aborted!</h2>
+
+                        <table border="1" cellpadding="8" cellspacing="0" style="border-collapse: collapse; width: 100%;">
+                            <tr style="background-color: #f2f2f2;">
+                                <td><b>Project</b></td>
+                                <td>${REPO_NAME}</td>
+                            </tr>
+                            <tr>
+                                <td><b>Branch</b></td>
+                                <td>${BRANCH_NAME}</td>
+                            </tr>
+                            <tr style="background-color: #f2f2f2;">
+                                <td><b>Build Number</b></td>
+                                <td>#${BUILD_NUMBER}</td>
+                            </tr>
+                            <tr>
+                                <td><b>Build URL</b></td>
+                                <td><a href="${BUILD_URL}">${BUILD_URL}</a></td>
+                            </tr>
+                        </table>
+
+                        <br/>
+                        <p style="color: #856404;"><b>Possible Reasons:</b></p>
+                        <ul>
+                            <li>Commit is older than 12 hours</li>
+                            <li>'Ready to build' keyword missing in commit message</li>
+                            <li>No version tag like v1.0.0 found in commit message</li>
+                        </ul>
+                        <p>Jenkins Automation</p>
+
+                    </body>
+                    </html>
+                """,
+                mimeType: 'text/html'
+            )
+        }
+    }
+}
+
+// Helper: Checkout Repository
+def checkoutRepo(String repoUrl, String branchName, boolean isTriggeringRepo = false) {
+    sh "git config --global --add safe.directory ${pwd()}"
+    def scmVars = checkout([
+        $class: 'GitSCM',
+        branches: [[name: "${branchName}"]],
+        userRemoteConfigs: [[
+            url: repoUrl,
+            credentialsId: 'dev-git-token'
+        ]]
+    ])
+
+    def commitHash = sh(script: "git rev-parse HEAD || echo 'checkoutRepo'", returnStdout: true).trim()
+    if (!commitHash) {
+        error("Git checkout failed for ${repoUrl}! No valid commit found.")
+    }
+    echo "Checked out commit: ${commitHash} from ${repoUrl}"
+}
+
+// Helper: Tag Repository
+def tagRepo(String version, String repoName) {
+    withCredentials([string(credentialsId: 'dev-git-token', variable: 'GIT_TOKEN')]) {
+        sh """
+            git remote set-url origin https://x-access-token:\$GIT_TOKEN@github.com/${ORG_NAME}/${repoName}.git
+            git fetch --tags
+            git tag -a '${version}' -m 'Tagging commit ${version}'
+            git push origin ${version}
+        """
     }
 }
